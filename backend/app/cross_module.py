@@ -16,6 +16,7 @@ import math
 from datetime import datetime, date
 from typing import Any
 
+from app import annual_basis
 from app.services import service_for
 
 
@@ -272,8 +273,13 @@ def link_genetic_to_research(sample_id: int) -> dict[str, Any]:
     return {"created": True, "research_id": new_id, "research_output": output}
 
 
-def build_annual_summary(year: int) -> dict[str, Any]:
-    """汇总全年追踪、观测、普查、救护、研究成果等多源数据，生成年度总结信息。"""
+def build_annual_summary(year: int, report_id: int | None = None) -> dict[str, Any]:
+    """汇总全年多源数据生成年度总结，观测部分沿"最近一次已确认"的纳入依据取数。
+
+    观测数、来源记录和有效时段全部来自同一次快照（见 ``annual_basis``），
+    不会出现数量与来源条数不一致。已发布报告继续引用归档里冻结的旧版依据，
+    后续观测被退回也不会改写已发布内容。
+    """
     from app.store import store
 
     def _count(module: str, status_filter: str | None = None) -> int:
@@ -282,75 +288,251 @@ def build_annual_summary(year: int) -> dict[str, Any]:
             return sum(1 for r in rows if r.get("status") == status_filter)
         return len(rows)
 
-    def _sum_field(module: str, field: str) -> int:
-        total = 0
-        for row in store.rows(module):
-            try:
-                total += int(row.get(field, 0))
-            except (ValueError, TypeError):
-                pass
-        return total
+    with annual_basis.observation_basis_lock():
+        rows = store.rows("annual_summary")
+        existing = next(
+            (
+                r for r in rows
+                if annual_basis.report_year(r) == year
+                or str(r.get("报告年份", "")) == str(year)
+            ),
+            None,
+        )
+        if report_id is not None:
+            existing = store.find("annual_summary", report_id) or existing
 
-    # 汇总各模块年度数据
-    species_count = _count("species_register")
-    device_count = _count("tracking_device")
-    location_count = _count("location_record")
-    observation_count = _count("behavior_observe")
-    census_count = _count("population_census", "已确认")
-    rescue_count = _count("rescue_record", "已放归")
-    migration_count = _count("migration_track", "已验证")
-    genetic_count = _count("genetic_sample", "已入库")
-    patrol_count = _count("patrol_record", "已审阅")
-    research_count = _count("research_output", "已发表")
-    threat_count = _count("threat_assessment", "已签发")
+        # 已发布报告只回查归档快照，不重新取数，旧版引用保持不变。
+        if existing is not None and annual_basis.entry_uses_frozen_basis(existing):
+            frozen = annual_basis.frozen_basis_for_entry(existing)
+            if frozen is not None:
+                frozen_observation_count = frozen["observation_count"]
+                return {
+                    "year": year,
+                    "summary": _summary_payload(
+                        _count("species_register"),
+                        _count("tracking_device"),
+                        _count("location_record"),
+                        frozen_observation_count,
+                        _count("population_census", "已确认"),
+                        _count("rescue_record", "已放归"),
+                        _count("migration_track", "已验证"),
+                        _count("genetic_sample", "已入库"),
+                        _count("patrol_record", "已审阅"),
+                        _count("research_output", "已发表"),
+                        _count("threat_assessment", "已签发"),
+                    ),
+                    "annual_summary_entry": existing,
+                    "observation_basis": frozen,
+                    "basis_frozen": True,
+                }
 
-    # 自动创建年度总结记录
-    rows = store.rows("annual_summary")
-    new_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
-    existing = [r for r in rows if str(r.get("报告年份", "")) == str(year)]
-    if existing:
-        summary = existing[0]
-    else:
-        species_list = [r.get("物种名称", "") for r in store.rows("species_register") if r.get("物种名称")]
+        basis = annual_basis.publish_basis(
+            year, trigger="年度汇总", report_id=report_id,
+        )
+        observation_count = basis["observation_count"]
+
+        species_count = _count("species_register")
+        device_count = _count("tracking_device")
+        location_count = _count("location_record")
+        census_count = _count("population_census", "已确认")
+        rescue_count = _count("rescue_record", "已放归")
+        migration_count = _count("migration_track", "已验证")
+        genetic_count = _count("genetic_sample", "已入库")
+        patrol_count = _count("patrol_record", "已审阅")
+        research_count = _count("research_output", "已发表")
+        threat_count = _count("threat_assessment", "已签发")
+
+        new_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
+        species_list = [
+            r.get("物种名称", "")
+            for r in store.rows("species_register") if r.get("物种名称")
+        ]
         main_findings = (
             f"{year}年累计追踪{location_count}条位置数据，"
             f"记录{observation_count}次行为观测，完成{census_count}次种群普查，"
             f"救护放归{rescue_count}个体，验证{genetic_count}份遗传样本。"
         )
-        total_data = species_count + location_count + observation_count + census_count + rescue_count + genetic_count
-        summary = {
-            "id": new_id,
-            "报告年份": str(year),
-            "覆盖物种": "、".join(species_list[:5]) if species_list else "全物种",
-            "主要发现": main_findings,
-            "数据总量": str(total_data),
-            "保护建议": f"根据{threat_count}项威胁评估，建议加强巡护与栖息地保护",
-            "编制人": "系统汇总",
-            "报告状态": "编制中",
-            "备注说明": f"自动汇总{year}年度数据，含{species_count}个物种、{device_count}台设备",
-            "status": "编制中",
-            "pending": True,
-            "abnormal": False,
-        }
-        rows.append(summary)
+        total_data = (
+            species_count + location_count + observation_count
+            + census_count + rescue_count + genetic_count
+        )
+        if existing is None:
+            summary = {
+                "id": new_id,
+                "报告年份": str(year),
+                "覆盖物种": "、".join(species_list[:5]) if species_list else "全物种",
+                "主要发现": main_findings,
+                "数据总量": str(total_data),
+                "保护建议": f"根据{threat_count}项威胁评估，建议加强巡护与栖息地保护",
+                "编制人": "系统汇总",
+                "报告状态": "编制中",
+                "备注说明": f"自动汇总{year}年度数据，含{species_count}个物种、{device_count}台设备",
+                "status": "编制中",
+                "pending": True,
+                "abnormal": False,
+            }
+            rows.append(summary)
+        else:
+            summary = existing
+            # 编制中的报告视为正在编制，可随最新依据刷新派生内容；
+            # 已提交/已审核/已发布的正文保持不动。
+            if str(summary.get("status") or "") == "编制中":
+                summary["主要发现"] = main_findings
+                summary["数据总量"] = str(total_data)
+                summary["保护建议"] = (
+                    f"根据{threat_count}项威胁评估，建议加强巡护与栖息地保护"
+                )
+                summary["备注说明"] = (
+                    f"自动汇总{year}年度数据，含{species_count}个物种、{device_count}台设备"
+                )
 
+        # 编制中的报告按本次快照重算；已提交/已审核/已发布的内容不能被
+        # 新快照覆盖，只能标记为"须重新编制"，否则依据漂移就无从发现。
+        report_status = str(summary.get("status") or "")
+        if report_status not in ("编制中", ""):
+            current_digest = basis["digest"]
+            committed_digest = str(summary.get("纳入依据摘要") or "")
+            if committed_digest and committed_digest != current_digest:
+                summary["stale"] = True
+                summary["submission_state"] = "须重新编制"
+                summary["观测数_当前依据"] = observation_count
+                summary["观测来源_当前依据"] = list(basis["source_record_ids"])
+                summary["观测有效时段_当前依据"] = basis["effective_period"]
+            elif committed_digest:
+                summary["stale"] = False
+                summary["submission_state"] = (
+                    "已发布" if report_status == "已发布" else "仍可提交"
+                )
+            # 已提交/已审核的报告保留上次编制时的纳入依据引用，供复核追溯。
+            return {
+                "year": year,
+                "summary": _summary_payload(
+                    species_count,
+                    device_count,
+                    location_count,
+                    int(summary.get("观测数") or observation_count),
+                    census_count,
+                    rescue_count,
+                    migration_count,
+                    genetic_count,
+                    patrol_count,
+                    research_count,
+                    threat_count,
+                ),
+                "annual_summary_entry": summary,
+                "observation_basis": {
+                    key: value for key, value in basis.items()
+                    if key != "observations"
+                },
+                "basis_frozen": False,
+                "committed_basis_digest": str(
+                    summary.get("纳入依据摘要") or ""
+                ),
+            }
+
+        summary["观测数"] = observation_count
+        summary["观测来源"] = list(basis["source_record_ids"])
+        summary["观测有效时段"] = basis["effective_period"]
+        summary["纳入依据ID"] = basis["basis_id"]
+        summary["纳入依据版本"] = basis["revision"]
+        summary["纳入依据摘要"] = basis["digest"]
+        summary["纳入依据发布时机"] = basis["created_at"]
+        summary["纳入依据触发"] = basis["trigger"]
+        summary["纳入依据可复核"] = True
+        summary["观测数_纳入依据"] = len(basis["source_record_ids"])
+        summary["stale"] = False
+        summary["submission_state"] = "仍可提交"
+
+        return {
+            "year": year,
+            "summary": _summary_payload(
+                species_count,
+                device_count,
+                location_count,
+                observation_count,
+                census_count,
+                rescue_count,
+                migration_count,
+                genetic_count,
+                patrol_count,
+                research_count,
+                threat_count,
+            ),
+            "annual_summary_entry": summary,
+            "observation_basis": basis,
+            "basis_frozen": False,
+        }
+
+
+def _summary_payload(
+    species_count: int,
+    device_count: int,
+    location_count: int,
+    observation_count: int,
+    census_count: int,
+    rescue_count: int,
+    migration_count: int,
+    genetic_count: int,
+    patrol_count: int,
+    research_count: int,
+    threat_count: int,
+) -> dict[str, int]:
+    """汇总各模块年度数据的统一载荷，保持既有字段名不变。"""
     return {
-        "year": year,
-        "summary": {
-            "species": species_count,
-            "devices": device_count,
-            "locations": location_count,
-            "observations": observation_count,
-            "confirmed_census": census_count,
-            "released_rescues": rescue_count,
-            "verified_migrations": migration_count,
-            "stored_genetic": genetic_count,
-            "reviewed_patrols": patrol_count,
-            "published_research": research_count,
-            "issued_threats": threat_count,
-        },
-        "annual_summary_entry": summary,
+        "species": species_count,
+        "devices": device_count,
+        "locations": location_count,
+        "observations": observation_count,
+        "confirmed_census": census_count,
+        "released_rescues": rescue_count,
+        "verified_migrations": migration_count,
+        "stored_genetic": genetic_count,
+        "reviewed_patrols": patrol_count,
+        "published_research": research_count,
+        "issued_threats": threat_count,
     }
+
+
+def build_observation_basis(year: int, *, force: bool = False) -> dict[str, Any]:
+    """对外暴露观测纳入依据的发布/查询入口。"""
+    return annual_basis.publish_basis(year, trigger="手动发布依据", force=force)
+
+
+def observation_basis_history(year: int) -> list[dict[str, Any]]:
+    return annual_basis.basis_history(year)
+
+
+def submit_annual_summary(
+    report_id: int, *, basis_id: int | None = None
+) -> dict[str, Any]:
+    return annual_basis.submit_report(report_id, basis_id=basis_id)
+
+
+def publish_annual_report(report_id: int) -> dict[str, Any]:
+    return annual_basis.publish_report(report_id)
+
+
+def recompile_annual_summary(report_id: int) -> dict[str, Any]:
+    """依据漂移后按当前已确认结果重新编制，并同步刷新报告正文。"""
+    result = annual_basis.recompile_report(report_id)
+    if not result.get("ok"):
+        return result
+    entry = result["entry"]
+    year = annual_basis.report_year(entry)
+    if year is not None:
+        refreshed = build_annual_summary(year, report_id=report_id)
+        result["entry"] = refreshed["annual_summary_entry"]
+        result["observation_basis"] = refreshed["observation_basis"]
+        result["message"] = (
+            f"已按当前已确认结果重新编制，纳入 "
+            f"{refreshed['annual_summary_entry']['观测数']} 条观测"
+            f"（来源 {refreshed['annual_summary_entry']['观测来源']}）"
+        )
+    return result
+
+
+def annual_report_history(report_id: int) -> dict[str, Any]:
+    return annual_basis.report_history(report_id)
 
 
 def _haversine_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:

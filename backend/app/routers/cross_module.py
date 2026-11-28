@@ -5,11 +5,17 @@ from fastapi import APIRouter, HTTPException
 
 from app.cross_module import (
     analyze_behavior_for_data_analysis,
+    annual_report_history,
     build_annual_summary,
     build_migration_from_locations,
+    build_observation_basis,
     check_device_signal_for_locations,
     link_genetic_to_research,
     link_rescue_to_species,
+    observation_basis_history,
+    publish_annual_report,
+    recompile_annual_summary,
+    submit_annual_summary,
     trigger_threat_from_patrol,
     update_species_population_from_census,
 )
@@ -81,10 +87,55 @@ def create_research_from_genetic(sample_id: int):
 
 
 @router.get("/annual-summary")
-def get_annual_summary(year: int):
+def get_annual_summary(year: int, report_id: int | None = None):
     """汇总全年多源数据生成年度总结。"""
-    result = build_annual_summary(year)
+    result = build_annual_summary(year, report_id=report_id)
     return result
+
+
+@router.get("/annual-summary/observation-basis")
+def get_observation_basis(year: int, force: bool = False):
+    """发布/查询某年度观测纳入依据：数量、来源与有效时段来自同一次读取。"""
+    return build_observation_basis(year, force=force)
+
+
+@router.get("/annual-summary/observation-basis/history")
+def get_observation_basis_history(year: int):
+    """某年度观测纳入依据的版本历史，用于复核每次审核/退回后的取数。"""
+    return {"year": year, "items": observation_basis_history(year)}
+
+
+@router.post("/annual-summary/{report_id}/submit")
+def submit_annual(report_id: int, basis_id: int | None = None):
+    """提交年度总结：依据漂移时拒绝并要求重新编制，重复提交复用归档。"""
+    result = submit_annual_summary(report_id, basis_id=basis_id)
+    if result.get("entry") is None and not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message", "提交失败"))
+    return result
+
+
+@router.post("/annual-summary/{report_id}/publish")
+def publish_annual(report_id: int):
+    """发布年度总结并冻结观测纳入依据。"""
+    result = publish_annual_report(report_id)
+    if result.get("entry") is None and not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message", "发布失败"))
+    return result
+
+
+@router.post("/annual-summary/{report_id}/recompile")
+def recompile_annual(report_id: int):
+    """依据漂移后按当前已确认结果重新编制报告。"""
+    result = recompile_annual_summary(report_id)
+    if result.get("entry") is None:
+        raise HTTPException(status_code=404, detail=result.get("message", "重新编制失败"))
+    return result
+
+
+@router.get("/annual-summary/{report_id}/history")
+def get_annual_history(report_id: int):
+    """回查报告的提交/归档记录与冻结的旧版观测依据。"""
+    return annual_report_history(report_id)
 
 
 @router.get("/overview/data-quality")

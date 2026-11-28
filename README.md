@@ -77,5 +77,33 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 年度总结的观测取数边界
+
+年度总结的观测部分不再直接 `count(behavior_observe)`，而是沿“观测纳入依据”
+（`backend/app/annual_basis.py`）取数：
+
+- **同属一次读取**：某年度可纳入的观测（已提交/已审核）一次读成不可变快照，
+  数量、来源记录 ID 与有效时段全部由同一份快照派生，不会出现“数量 2、来源 1 条”。
+- **按业务结果发布**：行为观测“审核通过 / 退回补充”后立即发布新的依据版本；
+  年度总结、提交校验与后续复核都读最新已确认版本。
+- **提交乐观校验**：年度汇总保存依据摘要；提交时重算并比对，摘要漂移即返回
+  `can_submit=false / requires_recompile=true`，须先 `recompile` 再提交。
+- **发布即冻结**：报告发布后引用归档里的旧版依据，后续退回不抹去旧版引用。
+- **幂等归档**：同一报告重复提交只产生一条归档（`duplicate_submits` 计数），
+  归档与依据均按观测 ID 去重，一次观测只计一个实际来源。
+
+相关接口：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/cross/annual-summary?year=&report_id=` | 年度汇总（已发布报告返回冻结依据） |
+| GET | `/api/cross/annual-summary/observation-basis?year=&force=` | 发布/查询观测纳入依据 |
+| GET | `/api/cross/annual-summary/observation-basis/history?year=` | 依据版本历史 |
+| POST | `/api/cross/annual-summary/{id}/submit?basis_id=` | 提交并归档 |
+| POST | `/api/cross/annual-summary/{id}/recompile` | 依据漂移后重新编制 |
+| POST | `/api/cross/annual-summary/{id}/publish` | 发布并冻结依据 |
+| GET | `/api/cross/annual-summary/{id}/history` | 归档与旧版依据回查 |
+
+
 领域：应用开发
 子方向：web前端/全栈开发

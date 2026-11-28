@@ -103,9 +103,47 @@ export async function createResearchFromGenetic(sampleId: number): Promise<any> 
   return await response.json()
 }
 
-export async function buildAnnualSummary(year: number): Promise<any> {
-  const response = await request(`/api/cross/annual-summary?year=${year}`)
+export async function buildAnnualSummary(year: number, reportId?: number): Promise<any> {
+  const query = new URLSearchParams({ year: String(year) })
+  if (reportId !== undefined) query.set('report_id', String(reportId))
+  const response = await request(`/api/cross/annual-summary?${query}`)
   if (!response.ok) throw new Error('年度总结生成失败')
+  return await response.json()
+}
+
+export async function loadObservationBasis(year: number, force = false): Promise<any> {
+  const response = await request(
+    `/api/cross/annual-summary/observation-basis?year=${year}&force=${force}`,
+  )
+  if (!response.ok) throw new Error('观测纳入依据读取失败')
+  return await response.json()
+}
+
+export async function submitAnnualSummary(reportId: number, basisId?: number): Promise<any> {
+  const query = basisId === undefined ? '' : `?basis_id=${basisId}`
+  const response = await request(`/api/cross/annual-summary/${reportId}/submit${query}`, {
+    method: 'POST',
+  })
+  return await response.json()
+}
+
+export async function recompileAnnualSummary(reportId: number): Promise<any> {
+  const response = await request(`/api/cross/annual-summary/${reportId}/recompile`, {
+    method: 'POST',
+  })
+  return await response.json()
+}
+
+export async function publishAnnualReport(reportId: number): Promise<any> {
+  const response = await request(`/api/cross/annual-summary/${reportId}/publish`, {
+    method: 'POST',
+  })
+  return await response.json()
+}
+
+export async function loadAnnualHistory(reportId: number): Promise<any> {
+  const response = await request(`/api/cross/annual-summary/${reportId}/history`)
+  if (!response.ok) throw new Error('年度总结归档回查失败')
   return await response.json()
 }
 
